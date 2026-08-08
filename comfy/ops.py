@@ -16,6 +16,7 @@
     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 
+import os
 import torch
 import logging
 import contextlib
@@ -1050,21 +1051,72 @@ class QuantLinearFunc(torch.autograd.Function):
 
 # Quantized-weight module helpers
 
+_warned_xpu_fp8_fallback = False
+
+
+def _is_fp8_quantized_tensor(t):
+    if t is None:
+        return False
+    if isinstance(t, QuantizedTensor):
+        layout = getattr(t, '_layout_cls', '')
+        if layout and "FP8" in layout and "NVFP4" not in layout and "MXFP8" not in layout:
+            return True
+    return False
+
+
 def _quantized_apply(module, fn, recurse=True):
     """Re-wrap Parameters after fn so .to()/.cuda() propagate through QuantizedTensor weights."""
     if recurse:
         for child in module.children():
             child._apply(fn)
+
+    # Probe fn to infer target device — only needed for XPU FP8 fallback
+    _probe_device = None
+
     for key, param in module._parameters.items():
         if param is None:
             continue
-        p = fn(param)
+
+        if _probe_device is None and _is_fp8_quantized_tensor(param):
+            try:
+                _probe = torch.empty(0, device=param.device, dtype=torch.float32)
+                _probe_result = fn(_probe)
+                _probe_device = _probe_result.device
+            except Exception:
+                _probe_device = torch.device("cpu")
+
+        if _probe_device is not None and _probe_device.type == "xpu" and os.environ.get("OMNI_FP8_KEEP_ON_MOVE") != "1" and _is_fp8_quantized_tensor(param):
+            # XPU stopgap for FP8 quantized tensors:
+            # avoid quantized clone() during Module.to("xpu") which can segfault on XPU.
+            # Dequantize to bf16 first, then move the dense tensor to target device.
+            # See: https://github.com/comfyanonymous/ComfyUI/issues/14514
+            global _warned_xpu_fp8_fallback
+            if not _warned_xpu_fp8_fallback:
+                _warned_xpu_fp8_fallback = True
+                logging.warning(
+                    "XPU FP8 fallback: dequantizing FP8 quantized tensor to bf16 before moving to XPU. "
+                    "This prevents a known crash but uses more memory."
+                )
+            dense = param.dequantize()
+            if dense.dtype != torch.bfloat16:
+                dense = dense.to(dtype=torch.bfloat16)
+            p = fn(dense)
+        else:
+            p = fn(param)
+
         if (not torch.is_inference_mode_enabled()) and p.is_inference():
             p = p.clone()
         module.register_parameter(key, torch.nn.Parameter(p, requires_grad=False))
+
     for key, buf in module._buffers.items():
         if buf is not None:
-            module._buffers[key] = fn(buf)
+            if _probe_device is not None and _probe_device.type == "xpu" and os.environ.get("OMNI_FP8_KEEP_ON_MOVE") != "1" and _is_fp8_quantized_tensor(buf):
+                dense = buf.dequantize()
+                if dense.dtype != torch.bfloat16:
+                    dense = dense.to(dtype=torch.bfloat16)
+                module._buffers[key] = fn(dense)
+            else:
+                module._buffers[key] = fn(buf)
     return module
 
 
